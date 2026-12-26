@@ -164,6 +164,7 @@ def test_download_verifies_identity_and_content(tmp_path):
     saved = searcher.download_pdf("https://openreview.net/forum?id=Note123", str(tmp_path))
     assert Path(saved).read_bytes().startswith(b"%PDF-")
     assert Path(saved).name == "openreview_Note123.pdf"
+    assert (Path(saved).stat().st_mode & 0o777) == 0o644
     assert searcher.session.get.call_args.kwargs["params"] == {"id": "Note123"}
 
 

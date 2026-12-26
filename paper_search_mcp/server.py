@@ -356,6 +356,10 @@ async def _download_from_url(
         ) as file_obj:
             temporary_path = file_obj.name
             file_obj.write(content)
+        # The `/downloads` volume is shared with the wiki writer (uid 100) and
+        # opencode (uid 1001); NamedTemporaryFile creates the file 0600, so make
+        # the final copy readable before it lands under its final name.
+        os.chmod(temporary_path, 0o644)
         os.replace(temporary_path, output_path)
         temporary_path = ""
         return output_path

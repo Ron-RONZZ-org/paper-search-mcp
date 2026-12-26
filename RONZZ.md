@@ -27,6 +27,8 @@ This repository is the ronzz.ORG fork of
   (comma-separated) replaces the built-in list. A mirror that returns a PDF
   which does not match the expected title/DOI is skipped and its file deleted.
 
+- Downloaded PDFs written via `tempfile.NamedTemporaryFile` (`server._download_from_url`, arXiv, Semantic Scholar, `public_pdf.save_verified_pdf`) are chmod'd `0644` before the atomic rename: `/downloads` is shared with the wiki writer (uid 100) and opencode (uid 1001), and `NamedTemporaryFile` creates `0600` files those readers cannot open.
+
 ## Updating from upstream
 
 ```bash

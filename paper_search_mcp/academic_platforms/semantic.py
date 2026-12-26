@@ -424,6 +424,9 @@ class SemanticSearcher(PaperSource):
             ) as temporary:
                 temporary_path = temporary.name
                 temporary.write(content)
+            # NamedTemporaryFile creates the file 0600; the shared /downloads
+            # copy must be readable by the wiki writer and opencode.
+            os.chmod(temporary_path, 0o644)
             os.replace(temporary_path, pdf_path)
             temporary_path = ""
         finally:

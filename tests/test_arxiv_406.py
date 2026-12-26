@@ -1,5 +1,6 @@
 """Deterministic coverage of anomalous arXiv HTTP 406 responses (#121)."""
 import asyncio
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
@@ -188,6 +189,7 @@ def test_success_is_paced_streamed_and_atomically_saved(searcher, monkeypatch, t
     get = response(monkeypatch, [pdf_bytes[:11], b'', pdf_bytes[11:]])
     path = searcher.download_pdf(paper_id, str(tmp_path / 'with spaces'))
     assert open(path, 'rb').read() == pdf_bytes
+    assert (Path(path).stat().st_mode & 0o777) == 0o644
     assert get.call_args.kwargs == {'stream': True, 'timeout': (10, 30)}
     searcher._pace_locked.assert_called_once_with()
     assert not list(tmp_path.rglob('*.part'))

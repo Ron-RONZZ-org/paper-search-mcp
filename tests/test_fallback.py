@@ -621,6 +621,7 @@ class TestDownloadFromUrl(unittest.TestCase):
                 )
 
             self.assertEqual(result, os.path.join(save_path, "verified.pdf"))
+            self.assertEqual(os.stat(result).st_mode & 0o777, 0o644)
             with open(result, "rb") as downloaded:
                 self.assertEqual(downloaded.read(), content)
             self.assertEqual(

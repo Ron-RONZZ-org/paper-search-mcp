@@ -103,6 +103,7 @@ def test_pdf_bytes_are_saved_regardless_of_url_or_mime(
     expected = save_path / "semantic_paper_123.pdf"
     assert result == str(expected)
     assert expected.read_bytes() == content
+    assert (expected.stat().st_mode & 0o777) == 0o644
     assert list(save_path.iterdir()) == [expected]
     get.assert_called_once_with("https://example.org/download?id=123", timeout=30)
 

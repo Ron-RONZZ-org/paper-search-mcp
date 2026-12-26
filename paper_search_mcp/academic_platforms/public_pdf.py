@@ -45,6 +45,9 @@ def save_verified_pdf(response, output: Path, expected_title: str) -> str:
         with tempfile.NamedTemporaryFile(dir=output.parent, suffix=".part", delete=False) as handle:
             temporary = handle.name
             handle.write(content)
+        # NamedTemporaryFile creates the file 0600; the shared /downloads copy
+        # must be readable by the wiki writer and opencode.
+        os.chmod(temporary, 0o644)
         os.replace(temporary, output)
         temporary = None
     finally:

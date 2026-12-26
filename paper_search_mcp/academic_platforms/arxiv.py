@@ -266,6 +266,9 @@ class ArxivSearcher(PaperSource):
                         if size > self.MAX_PDF_BYTES:
                             raise requests.RequestException("arXiv PDF exceeds the 100 MiB limit")
                         temporary.write(chunk)
+                # Shared /downloads copy: NamedTemporaryFile is 0600; the wiki
+                # writer and opencode run as other uids.
+                os.chmod(temporary_path, 0o644)
                 with open(temporary_path, "rb") as downloaded:
                     if not re.match(
                         rb"\s*(?:\xef\xbb\xbf)?\s*%PDF-\d\.\d(?:\s|$)", downloaded.read(1024)
