@@ -3,11 +3,43 @@ from typing import List, Optional, Dict, Any
 from datetime import datetime
 import requests
 import time
+from ..config import get_env
+from ..errors import ProviderError, RateLimitedError
 from ..paper import Paper
 from .base import PaperSource
 import logging
 
 logger = logging.getLogger(__name__)
+
+REQUEST_TIMEOUT_SECONDS = 10.0
+RATE_LIMIT_ATTEMPTS = 3
+MAX_RATE_LIMIT_WAIT_SECONDS = 8.0
+
+
+def polite_email() -> str:
+    """Contact address for Crossref's polite pool, or "" when none is configured.
+
+    The address is deployment configuration (PAPER_SEARCH_MCP_CONTACT_EMAIL,
+    falling back to PAPER_SEARCH_MCP_UNPAYWALL_EMAIL); no personal address is
+    baked into the source.
+    """
+    for name in ("CONTACT_EMAIL", "UNPAYWALL_EMAIL"):
+        value = get_env(name, "").strip()
+        if value:
+            return value
+    return ""
+
+
+def retry_after_seconds(response, attempt: int) -> float:
+    """Seconds to wait before retrying a 429, honouring Retry-After when sent."""
+    header = (response.headers.get("Retry-After") or "").strip()
+    if header:
+        try:
+            return min(MAX_RATE_LIMIT_WAIT_SECONDS, max(0.0, float(header)))
+        except ValueError:
+            pass
+    return min(MAX_RATE_LIMIT_WAIT_SECONDS, float(2 ** attempt))
+
 
 class CrossRefSearcher(PaperSource):
     """Searcher for CrossRef database papers"""
@@ -15,7 +47,7 @@ class CrossRefSearcher(PaperSource):
     BASE_URL = "https://api.crossref.org"
 
     # User agent for polite API usage as per CrossRef etiquette
-    USER_AGENT = "paper-search-mcp/0.1.3 (https://github.com/Dragonatorul/paper-search-mcp; mailto:paper-search@example.org)"
+    USER_AGENT = "paper-search-mcp/1.0 (https://github.com/openags/paper-search-mcp)"
 
     # Only filter types that unambiguously describe review artifacts or pieces
     # of another work. Datasets, reports, and standards remain valid citable
@@ -31,11 +63,33 @@ class CrossRefSearcher(PaperSource):
     )
     
     def __init__(self):
+        self.contact_email = polite_email()
         self.session = requests.Session()
+        user_agent = self.USER_AGENT
+        if self.contact_email:
+            user_agent = f"{user_agent} (mailto:{self.contact_email})"
         self.session.headers.update({
-            'User-Agent': self.USER_AGENT,
+            'User-Agent': user_agent,
             'Accept': 'application/json'
         })
+
+    def _get_with_retry(self, url: str, params: Dict[str, Any]) -> requests.Response:
+        """GET with backoff on 429; returns the last response (which may be a 429)."""
+        response = None
+        for attempt in range(RATE_LIMIT_ATTEMPTS):
+            response = self.session.get(url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
+            if response.status_code != 429:
+                return response
+            wait_seconds = retry_after_seconds(response, attempt)
+            logger.warning(
+                "Crossref rate-limited (429), waiting %.1fs (attempt %d/%d)",
+                wait_seconds,
+                attempt + 1,
+                RATE_LIMIT_ATTEMPTS,
+            )
+            if attempt + 1 < RATE_LIMIT_ATTEMPTS:
+                time.sleep(wait_seconds)
+        return response
     
     def search(self, query: str, max_results: int = 10, **kwargs) -> List[Paper]:
         """
@@ -65,18 +119,13 @@ class CrossRefSearcher(PaperSource):
             if 'order' in kwargs:
                 params['order'] = kwargs['order']
                 
-            # Add polite pool parameter
-            params['mailto'] = 'paper-search@example.org'
-            
+            # Add polite pool parameter only when a contact address is configured
+            if self.contact_email:
+                params['mailto'] = self.contact_email
+
             url = f"{self.BASE_URL}/works"
-            response = self.session.get(url, params=params, timeout=30)
-            
-            if response.status_code == 429:
-                # Rate limited - wait and retry once
-                logger.warning("Rate limited by CrossRef API, waiting 2 seconds...")
-                time.sleep(2)
-                response = self.session.get(url, params=params, timeout=30)
-            
+            response = self._get_with_retry(url, params)
+
             response.raise_for_status()
             data = response.json()
             
@@ -289,35 +338,47 @@ class CrossRefSearcher(PaperSource):
     def get_paper_by_doi(self, doi: str) -> Optional[Paper]:
         """
         Get a specific paper by DOI.
-        
+
         Args:
             doi: Digital Object Identifier
-            
+
         Returns:
-            Paper object if found, None otherwise
+            Paper object when Crossref holds the DOI, None when Crossref answers
+            404.
+
+        Raises:
+            RateLimitedError: Crossref answered 429 on every attempt.
+            ProviderError: the request failed or Crossref did not answer 2xx.
         """
+        url = f"{self.BASE_URL}/works/{doi}"
+        params = {'mailto': self.contact_email} if self.contact_email else {}
         try:
-            url = f"{self.BASE_URL}/works/{doi}"
-            params = {'mailto': 'paper-search@example.org'}
-            
-            response = self.session.get(url, params=params, timeout=30)
-            
-            if response.status_code == 404:
-                logger.warning(f"DOI not found in CrossRef: {doi}")
-                return None
-                
-            response.raise_for_status()
+            response = self._get_with_retry(url, params)
+        except requests.RequestException as exc:
+            raise ProviderError("crossref", f"request for DOI {doi} failed: {exc}") from exc
+
+        if response.status_code == 404:
+            logger.info("DOI not found in CrossRef: %s", doi)
+            return None
+        if response.status_code == 429:
+            raise RateLimitedError(
+                "crossref",
+                f"DOI {doi} rate-limited after {RATE_LIMIT_ATTEMPTS} attempts",
+                retry_after=retry_after_seconds(response, RATE_LIMIT_ATTEMPTS - 1),
+            )
+        if response.status_code >= 400:
+            raise ProviderError(
+                "crossref",
+                f"DOI {doi} lookup failed: {response.text[:200]}",
+                status=response.status_code,
+            )
+
+        try:
             data = response.json()
-            
-            item = data.get('message', {})
-            return self._parse_crossref_item(item)
-            
-        except requests.RequestException as e:
-            logger.error(f"Error fetching DOI {doi} from CrossRef: {e}")
-            return None
-        except Exception as e:
-            logger.error(f"Unexpected error fetching DOI {doi}: {e}")
-            return None
+        except ValueError as exc:
+            raise ProviderError("crossref", f"DOI {doi} returned invalid JSON: {exc}") from exc
+        item = data.get('message', {})
+        return self._parse_crossref_item(item)
 
 if __name__ == "__main__":
     # Test CrossRefSearcher functionality

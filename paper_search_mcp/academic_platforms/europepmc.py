@@ -4,12 +4,16 @@ import requests
 import logging
 from datetime import datetime
 from pathlib import Path
+from ..download_guard import bot_challenge_kind
+from ..errors import ProviderError, SourceBlockedError
 from ..paper import Paper
 from ..utils import extract_doi
 from .base import PaperSource
 from pypdf import PdfReader
 
 logger = logging.getLogger(__name__)
+
+REQUEST_TIMEOUT_SECONDS = 10.0
 
 
 class EuropePMCSearcher(PaperSource):
@@ -66,7 +70,7 @@ class EuropePMCSearcher(PaperSource):
                 params['sort'] = kwargs['sort']
 
             # Make API request
-            response = self.session.get(f"{self.BASE_URL}/search", params=params, timeout=30)
+            response = self.session.get(f"{self.BASE_URL}/search", params=params, timeout=REQUEST_TIMEOUT_SECONDS)
             response.raise_for_status()
             data = response.json()
 
@@ -250,7 +254,9 @@ class EuropePMCSearcher(PaperSource):
             # First, get paper details to find PDF URL
             paper_details = self._get_paper_details(paper_id)
             if not paper_details:
-                raise ValueError(f"Could not retrieve details for Europe PMC paper {paper_id}")
+                raise ProviderError(
+                    "europepmc", f"could not retrieve details for paper {paper_id}"
+                )
 
             # Find PDF URL from fullTextUrlList
             pdf_url = ''
@@ -273,20 +279,33 @@ class EuropePMCSearcher(PaperSource):
                     pdf_url = f"https://www.ncbi.nlm.nih.gov/pmc/articles/{pmcid}/pdf/"
 
             if not pdf_url:
-                raise ValueError(f"Europe PMC paper {paper_id} does not have an accessible PDF")
+                raise ProviderError(
+                    "europepmc", f"paper {paper_id} has no downloadable PDF on Europe PMC or PMC"
+                )
 
             # Create save directory
             save_dir = Path(save_path)
             save_dir.mkdir(parents=True, exist_ok=True)
 
             # Download PDF
-            response = self.session.get(pdf_url, timeout=60)
+            response = self.session.get(pdf_url, timeout=REQUEST_TIMEOUT_SECONDS)
+            content_type = response.headers.get('Content-Type', '')
+            challenge = bot_challenge_kind(response.content, content_type)
+            if challenge:
+                raise SourceBlockedError(
+                    "europepmc",
+                    f"{challenge} at {pdf_url}",
+                    status=response.status_code,
+                )
             response.raise_for_status()
 
             # Check if response is actually a PDF
-            content_type = response.headers.get('Content-Type', '')
             if 'pdf' not in content_type.lower():
-                raise ValueError(f"URL does not point to a PDF file: {pdf_url}")
+                raise ProviderError(
+                    "europepmc",
+                    f"URL does not point to a PDF file: {pdf_url}",
+                    status=response.status_code,
+                )
 
             # Generate filename
             title = paper_details.get('title', 'paper').replace(' ', '_')[:50]
@@ -301,14 +320,17 @@ class EuropePMCSearcher(PaperSource):
             logger.info(f"Downloaded Europe PMC PDF to {filepath}")
             return str(filepath)
 
+        except (SourceBlockedError, ProviderError):
+            raise
         except requests.RequestException as e:
-            error_msg = f"Failed to download Europe PMC PDF for {paper_id}: {e}"
+            status = getattr(getattr(e, 'response', None), 'status_code', None)
+            error_msg = f"failed to download Europe PMC PDF for {paper_id}: {e}"
             logger.error(error_msg)
-            raise Exception(error_msg)
+            raise ProviderError("europepmc", error_msg, status=status) from e
         except Exception as e:
-            error_msg = f"Error downloading Europe PMC PDF for {paper_id}: {e}"
+            error_msg = f"error downloading Europe PMC PDF for {paper_id}: {e}"
             logger.error(error_msg)
-            raise Exception(error_msg)
+            raise ProviderError("europepmc", error_msg) from e
 
     def _get_paper_details(self, paper_id: str) -> Optional[Dict[str, Any]]:
         """Get detailed information for an Europe PMC paper by ID."""
@@ -335,7 +357,7 @@ class EuropePMCSearcher(PaperSource):
 
             params['query'] = query
 
-            response = self.session.get(f"{self.BASE_URL}/search", params=params, timeout=30)
+            response = self.session.get(f"{self.BASE_URL}/search", params=params, timeout=REQUEST_TIMEOUT_SECONDS)
             response.raise_for_status()
             data = response.json()
 
