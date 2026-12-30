@@ -7,7 +7,12 @@ name: Image (arm64)
 
 on:
   push:
-    branches: [main, ronzz/deploy]
+    branches: [main]
+    # Docs-only merges do not rebuild or redeploy the image.
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE'
+      - 'docs/**'
   workflow_dispatch:
 
 permissions:
