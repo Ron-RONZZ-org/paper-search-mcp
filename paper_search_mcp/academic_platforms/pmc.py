@@ -6,12 +6,16 @@ from datetime import datetime
 import logging
 import os
 from pathlib import Path
+from ..download_guard import bot_challenge_kind
+from ..errors import ProviderError, SourceBlockedError
 from ..paper import Paper
 from ..utils import extract_doi
 from .base import PaperSource
 from pypdf import PdfReader
 
 logger = logging.getLogger(__name__)
+
+REQUEST_TIMEOUT_SECONDS = 10.0
 
 
 class PMCSearcher(PaperSource):
@@ -56,7 +60,7 @@ class PMCSearcher(PaperSource):
                 'email': 'openags@example.com'
             }
 
-            search_response = self.session.get(self.EUTILS_SEARCH_URL, params=search_params, timeout=30)
+            search_response = self.session.get(self.EUTILS_SEARCH_URL, params=search_params, timeout=REQUEST_TIMEOUT_SECONDS)
             search_response.raise_for_status()
             search_root = ET.fromstring(search_response.content)
 
@@ -75,7 +79,7 @@ class PMCSearcher(PaperSource):
                 'email': 'openags@example.com'
             }
 
-            summary_response = self.session.get(self.EUTILS_SUMMARY_URL, params=summary_params, timeout=30)
+            summary_response = self.session.get(self.EUTILS_SUMMARY_URL, params=summary_params, timeout=REQUEST_TIMEOUT_SECONDS)
             summary_response.raise_for_status()
             summary_root = ET.fromstring(summary_response.content)
 
@@ -307,14 +311,25 @@ class PMCSearcher(PaperSource):
             save_dir.mkdir(parents=True, exist_ok=True)
 
             # Download PDF
-            response = self.session.get(pdf_url, timeout=60)
+            response = self.session.get(pdf_url, timeout=REQUEST_TIMEOUT_SECONDS)
+            content_type = response.headers.get('Content-Type', '')
+            challenge = bot_challenge_kind(response.content, content_type)
+            if challenge:
+                raise SourceBlockedError(
+                    "pmc",
+                    f"PMC served a {challenge} page to a non-browser client for {paper_id}; "
+                    "use an OA repository copy or download_url on an archived copy",
+                    status=response.status_code,
+                )
             response.raise_for_status()
 
             # Check if response is actually a PDF
-            content_type = response.headers.get('Content-Type', '')
             if 'pdf' not in content_type.lower():
-                # Might be an HTML page indicating no PDF available
-                raise ValueError(f"PMC article {paper_id} does not have an open access PDF")
+                raise ProviderError(
+                    "pmc",
+                    f"PMC article {paper_id} has no open access PDF at {pdf_url}",
+                    status=response.status_code,
+                )
 
             # Generate filename
             filename = f"{paper_id}.pdf"
@@ -327,14 +342,17 @@ class PMCSearcher(PaperSource):
             logger.info(f"Downloaded PMC PDF to {filepath}")
             return str(filepath)
 
+        except (SourceBlockedError, ProviderError):
+            raise
         except requests.RequestException as e:
-            error_msg = f"Failed to download PMC PDF for {paper_id}: {e}"
+            status = getattr(getattr(e, 'response', None), 'status_code', None)
+            error_msg = f"failed to download PMC PDF for {paper_id}: {e}"
             logger.error(error_msg)
-            raise Exception(error_msg)
+            raise ProviderError("pmc", error_msg, status=status) from e
         except Exception as e:
-            error_msg = f"Error downloading PMC PDF for {paper_id}: {e}"
+            error_msg = f"error downloading PMC PDF for {paper_id}: {e}"
             logger.error(error_msg)
-            raise Exception(error_msg)
+            raise ProviderError("pmc", error_msg) from e
 
     def read_paper(self, paper_id: str, save_path: str = "./downloads") -> str:
         """

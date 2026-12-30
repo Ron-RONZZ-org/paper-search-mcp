@@ -29,6 +29,14 @@ This repository is the ronzz.ORG fork of
 
 - Downloaded PDFs written via `tempfile.NamedTemporaryFile` (`server._download_from_url`, arXiv, Semantic Scholar, `public_pdf.save_verified_pdf`) are chmod'd `0644` before the atomic rename: `/downloads` is shared with the wiki writer (uid 100) and opencode (uid 1001), and `NamedTemporaryFile` creates `0600` files those readers cannot open.
 
+## Download chain robustness (2026-12-30)
+
+- `download_with_fallback` is bounded by `PAPER_SEARCH_MCP_DOWNLOAD_DEADLINE_SECONDS` (default 90 s); each repository search and each HTTP request in the chain gets 10 s. A client cancellation (`CancelledError`) is re-raised after logging, so the chain stops starting further sources. Failure text is one line per stage: `stage:reason elapsed, detail` with reason `blocked_by_bot_challenge`, `rate_limited`, `timeout`, `not_held`, `skipped` or `failed`.
+- `get_crossref_paper_by_doi` retries 429 with `Retry-After`/backoff (3 attempts) and raises a `ToolError` naming the failure instead of returning `{}`; a definitive 404 is also a `ToolError`. No personal contact address is baked in: Crossref/OpenAlex send `mailto` only when `PAPER_SEARCH_MCP_CONTACT_EMAIL` / `PAPER_SEARCH_MCP_OPENALEX_EMAIL` (or `PAPER_SEARCH_MCP_UNPAYWALL_EMAIL`) is configured for the deployment.
+- Europe PMC and PMC recognise a bot-challenge page (Cloudflare "Just a moment...", PMC proof-of-work "Preparing to download") and report `blocked_by_bot_challenge` with the host named, instead of "not a PDF".
+- OpenAIRE now queries the Graph API (`https://api.openaire.eu/graph/v3/research-products`, 10 s timeout); the old `/search/researchProducts` endpoint answers 405 from the gateway.
+- New tool `download_url(url, expected_title, expected_doi, filename, save_path)`: fetches a public https URL (private/loopback/link-local addresses refused, redirects re-checked hop by hop, 100 MB cap, 15 s connect) and only saves a PDF whose text matches the title/DOI hints; returns `path`, `bytes`, `sha256`, `verified`, `source_url`, `retrieved_at`.
+
 ## Updating from upstream
 
 ```bash

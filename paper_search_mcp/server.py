@@ -1,6 +1,7 @@
 # paper_search_mcp/server.py
 import argparse
 import asyncio
+import hashlib
 import io
 import logging
 import os
@@ -14,10 +15,11 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from threading import BoundedSemaphore
 from typing import Annotated, Any, Dict, List, Optional
 from pydantic import Field
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
 from .academic_platforms.arxiv import ArxivSearcher
@@ -44,6 +46,8 @@ from .academic_platforms.openreview import OpenReviewSearcher
 from .academic_platforms.unpaywall import UnpaywallResolver, UnpaywallSearcher
 from .academic_platforms.zenodo import ZenodoSearcher
 from .config import get_env, load_env_file
+from .download_guard import bot_challenge_kind, validate_public_https_url
+from .errors import BlockedUrlError, ProviderError, RateLimitedError
 from .search_cache import SearchCache, search_key
 
 # Initialize MCP server
@@ -52,6 +56,15 @@ logger = logging.getLogger(__name__)
 GOOGLE_SCHOLAR_TOOL_TIMEOUT_SECONDS = 20.0
 SEARCH_PAPERS_SOURCE_TIMEOUT_SECONDS = 45.0
 SEARCH_EXECUTOR_MAX_WORKERS = 32
+# One HTTP request in the download chain (search, resolve or PDF body). Keeps a
+# host that accepts the connection and never answers from spending the whole
+# call deadline.
+DOWNLOAD_REQUEST_TIMEOUT_SECONDS = 10.0
+# Whole download_with_fallback call. Env: PAPER_SEARCH_MCP_DOWNLOAD_DEADLINE_SECONDS.
+DEFAULT_DOWNLOAD_DEADLINE_SECONDS = 90.0
+# download_url limits.
+DOWNLOAD_URL_MAX_BYTES = 100 * 1024 * 1024
+DOWNLOAD_URL_MAX_REDIRECTS = 5
 # Tried in order. Override with PAPER_SEARCH_MCP_SCIHUB_MIRRORS (comma-separated).
 DEFAULT_SCIHUB_MIRRORS = (
     "https://sci-hub.ru",
@@ -298,6 +311,75 @@ def _safe_filename(filename_hint: str, default: str = "paper") -> str:
     return safe[:120]
 
 
+def _download_deadline_seconds() -> float:
+    """Whole-call budget for download_with_fallback (PAPER_SEARCH_MCP_DOWNLOAD_DEADLINE_SECONDS)."""
+    raw = (get_env("DOWNLOAD_DEADLINE_SECONDS", "") or "").strip()
+    if not raw:
+        return DEFAULT_DOWNLOAD_DEADLINE_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(
+            "PAPER_SEARCH_MCP_DOWNLOAD_DEADLINE_SECONDS=%r is not a number; using %.0f s",
+            raw,
+            DEFAULT_DOWNLOAD_DEADLINE_SECONDS,
+        )
+        return DEFAULT_DOWNLOAD_DEADLINE_SECONDS
+    if value <= 0:
+        logger.warning(
+            "PAPER_SEARCH_MCP_DOWNLOAD_DEADLINE_SECONDS=%r must be positive; using %.0f s",
+            raw,
+            DEFAULT_DOWNLOAD_DEADLINE_SECONDS,
+        )
+        return DEFAULT_DOWNLOAD_DEADLINE_SECONDS
+    return value
+
+
+def _failure_reason(text: str) -> str:
+    """Name the class of a stage's error text for the failure summary."""
+    lowered = (text or "").lower()
+    if "blocked_by_bot_challenge" in lowered or "challenge" in lowered or "blocked_url" in lowered:
+        return "blocked_by_bot_challenge"
+    if "rate_limited" in lowered or "429" in lowered or "rate-limited" in lowered:
+        return "rate_limited"
+    if "timed out" in lowered or "timeout" in lowered:
+        return "timeout"
+    if "does not have" in lowered or "not found" in lowered or "no repository pdf candidate" in lowered:
+        return "not_held"
+    return "failed"
+
+
+def _save_pdf_bytes(content: bytes, output_path: str) -> str:
+    """Write PDF bytes atomically with 0644 permissions, returning the final path."""
+    save_path = os.path.dirname(output_path) or "."
+    os.makedirs(save_path, exist_ok=True)
+    output_name = os.path.basename(output_path)
+    temporary_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{output_name}.",
+            suffix=".part",
+            dir=save_path,
+            delete=False,
+        ) as file_obj:
+            temporary_path = file_obj.name
+            file_obj.write(content)
+        # The `/downloads` volume is shared with the wiki writer (uid 100) and
+        # opencode (uid 1001); NamedTemporaryFile creates the file 0600, so make
+        # the final copy readable before it lands under its final name.
+        os.chmod(temporary_path, 0o644)
+        os.replace(temporary_path, output_path)
+        temporary_path = ""
+        return output_path
+    finally:
+        if temporary_path:
+            try:
+                os.remove(temporary_path)
+            except OSError:
+                pass
+
+
 async def _download_from_url(
     pdf_url: str,
     save_path: str,
@@ -311,10 +393,11 @@ async def _download_from_url(
 
     output_name = f"{_safe_filename(filename_hint)}.pdf"
     output_path = os.path.join(save_path, output_name)
-    temporary_path = ""
 
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
+        async with httpx.AsyncClient(
+            follow_redirects=True, timeout=DOWNLOAD_REQUEST_TIMEOUT_SECONDS
+        ) as client:
             response = await client.get(pdf_url)
 
         if response.status_code >= 400 or not response.content:
@@ -322,6 +405,17 @@ async def _download_from_url(
 
         content = bytes(response.content)
         content_type = (response.headers.get("content-type") or "").lower()
+        challenge = bot_challenge_kind(content, content_type)
+        if challenge:
+            logger.warning(
+                "Resolved URL served a %s page instead of a PDF: %s", challenge, pdf_url
+            )
+            return None
+        if len(content) > DOWNLOAD_URL_MAX_BYTES:
+            logger.warning(
+                "Resolved URL exceeded %d bytes: %s", DOWNLOAD_URL_MAX_BYTES, pdf_url
+            )
+            return None
         if not _looks_like_pdf(content):
             logger.warning(
                 "Resolved URL did not return PDF bytes: %s (content-type=%s)",
@@ -346,32 +440,71 @@ async def _download_from_url(
                 )
                 return None
 
-        os.makedirs(save_path, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            prefix=f".{output_name}.",
-            suffix=".part",
-            dir=save_path,
-            delete=False,
-        ) as file_obj:
-            temporary_path = file_obj.name
-            file_obj.write(content)
-        # The `/downloads` volume is shared with the wiki writer (uid 100) and
-        # opencode (uid 1001); NamedTemporaryFile creates the file 0600, so make
-        # the final copy readable before it lands under its final name.
-        os.chmod(temporary_path, 0o644)
-        os.replace(temporary_path, output_path)
-        temporary_path = ""
-        return output_path
+        return _save_pdf_bytes(content, output_path)
     except Exception as exc:
         logger.warning("Direct URL download failed for %s: %s", pdf_url, exc)
         return None
-    finally:
-        if temporary_path:
-            try:
-                os.remove(temporary_path)
-            except OSError:
-                pass
+
+
+async def _fetch_public_pdf_bytes(url: str) -> tuple[Optional[bytes], str]:
+    """Fetch a caller-supplied URL after the public-https guard, chasing redirects by hand.
+
+    Returns (pdf_bytes, "") or (None, reason). Every hop is validated again, so
+    a redirect cannot reach an internal address.
+    """
+    current = (url or "").strip()
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=False, timeout=DOWNLOAD_REQUEST_TIMEOUT_SECONDS
+        ) as client:
+            for hop in range(DOWNLOAD_URL_MAX_REDIRECTS + 1):
+                current = validate_public_https_url(current)
+                async with client.stream("GET", current) as response:
+                    status = response.status_code
+                    if status in (301, 302, 303, 307, 308):
+                        location = response.headers.get("location")
+                        if not location:
+                            return None, f"http_{status}_without_location"
+                        if hop == DOWNLOAD_URL_MAX_REDIRECTS:
+                            return None, "too_many_redirects"
+                        current = str(response.url.join(location))
+                        continue
+
+                    content_type = (response.headers.get("content-type") or "").lower()
+                    chunks: List[bytes] = []
+                    total = 0
+                    sniffed = False
+                    async for chunk in response.aiter_bytes():
+                        if not sniffed:
+                            sniffed = True
+                            challenge = bot_challenge_kind(chunk, content_type)
+                            if challenge:
+                                return None, (
+                                    f"blocked_by_bot_challenge (served a {challenge} page, "
+                                    f"HTTP {status})"
+                                )
+                        total += len(chunk)
+                        if total > DOWNLOAD_URL_MAX_BYTES:
+                            return None, f"too_large (over {DOWNLOAD_URL_MAX_BYTES} bytes)"
+                        chunks.append(chunk)
+
+                    if status >= 400:
+                        if status == 429:
+                            return None, "rate_limited (HTTP 429)"
+                        return None, f"http_{status}"
+                    content = b"".join(chunks)
+                    if not content:
+                        return None, "empty_response"
+                    if not _looks_like_pdf(content):
+                        return None, f"not_a_pdf (content-type={content_type or 'unknown'})"
+                    return content, ""
+    except BlockedUrlError as exc:
+        return None, f"blocked_url ({exc})"
+    except httpx.TimeoutException:
+        return None, f"timeout (over {DOWNLOAD_REQUEST_TIMEOUT_SECONDS:.0f}s)"
+    except httpx.HTTPError as exc:
+        return None, f"connection_error ({exc})"
+    return None, "too_many_redirects"
 
 
 def _looks_like_pdf(content: bytes) -> bool:
@@ -500,12 +633,15 @@ async def _try_repository_fallback(
     plausible-but-wrong PDF. The same `expected_title` is propagated to
     `_download_from_url` so the downloaded PDF's content is also verified.
     """
+    # Ordered by cost and yield: the API searchers answer in one request with a
+    # 10 s timeout; arXiv is slowest and rarely carries a direct PDF for a DOI.
     repository_searchers = [
-        ("arxiv", arxiv_searcher),
-        ("openaire", openaire_searcher),
-        ("core", core_searcher),
         ("europepmc", europepmc_searcher),
+        ("openalex", openalex_searcher),
+        ("core", core_searcher),
+        ("openaire", openaire_searcher),
         ("pmc", pmc_searcher),
+        ("arxiv", arxiv_searcher),
     ]
 
     validation_title = title if expected_title is None else expected_title
@@ -526,10 +662,23 @@ async def _try_repository_fallback(
 
     for repo_name, searcher in repository_searchers:
         for query in query_candidates:
+            started = time.monotonic()
             try:
-                papers = await asyncio.to_thread(searcher.search, query, max_results=3)
+                papers = await asyncio.wait_for(
+                    asyncio.to_thread(searcher.search, query, max_results=3),
+                    timeout=DOWNLOAD_REQUEST_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                repository_errors.append(
+                    f"{repo_name}:timeout ({DOWNLOAD_REQUEST_TIMEOUT_SECONDS:.0f}s) "
+                    f"searching {query[:60]!r}"
+                )
+                continue
             except Exception as exc:
-                repository_errors.append(f"{repo_name}:{exc}")
+                repository_errors.append(
+                    f"{repo_name}:{_failure_reason(str(exc))} "
+                    f"({time.monotonic() - started:.1f}s): {exc}"
+                )
                 continue
 
             if not papers:
@@ -575,6 +724,9 @@ async def _try_repository_fallback(
                 if downloaded:
                     return downloaded, ""
                 rejected_candidates += 1
+            # This query already returned candidates; searching the same
+            # repository again by title only burns the call deadline.
+            break
 
     if rejected_candidates:
         repository_errors.append(
@@ -1122,13 +1274,25 @@ async def get_crossref_paper_by_doi(doi: str) -> Dict:
     Args:
         doi: Digital Object Identifier (e.g., '10.1038/nature12373').
     Returns:
-        Paper metadata in dictionary format, or empty dict if not found.
-        
+        Paper metadata in dictionary format.
+    Raises:
+        ToolError: Crossref holds no record for the DOI (HTTP 404), is
+            rate-limited (HTTP 429 after retries) or the request failed.
     Example:
         get_crossref_paper_by_doi("10.1038/nature12373")
     """
-    paper = await asyncio.to_thread(crossref_searcher.get_paper_by_doi, doi)
-    return paper.to_dict() if paper else {}
+    try:
+        paper = await asyncio.to_thread(crossref_searcher.get_paper_by_doi, doi)
+    except RateLimitedError as exc:
+        raise ToolError(
+            f"Crossref rate-limited the DOI lookup for {doi} (HTTP 429); "
+            f"retry later. {exc}"
+        ) from exc
+    except ProviderError as exc:
+        raise ToolError(f"Crossref lookup failed for {doi}: {exc}") from exc
+    if paper is None:
+        raise ToolError(f"Crossref has no record for DOI {doi} (HTTP 404)")
+    return paper.to_dict()
 
 
 @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True})
@@ -1239,32 +1403,21 @@ async def download_scihub(
     )
 
 
-@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True})
-async def download_with_fallback(
-    source: str,
+async def _download_with_fallback_steps(
+    source_name: str,
     paper_id: str,
-    doi: str = "",
-    title: str = "",
-    save_path: str = "./downloads",
-    use_scihub: bool = False,
-    scihub_base_url: str = "",
-) -> str:
-    """Try source-native download, OA repositories, Unpaywall, then optional Sci-Hub.
+    doi: str,
+    title: str,
+    save_path: str,
+    use_scihub: bool,
+    scihub_base_url: str,
+    attempt_errors: List[str],
+) -> Optional[str]:
+    """Run the primary source, OA repositories, Unpaywall and (optionally) Sci-Hub.
 
-    Args:
-        source: Source name (arxiv, biorxiv, medrxiv, iacr, semantic, crossref, pubmed, pmc, core, europepmc, citeseerx, doaj, base, zenodo, hal, ssrn).
-        paper_id: Source-native paper identifier.
-        doi: Optional DOI used for repository/unpaywall/Sci-Hub fallback.
-        title: Optional title used for repository/Sci-Hub fallback when DOI is unavailable.
-        save_path: Directory to save downloaded files.
-        use_scihub: Whether to fallback to Sci-Hub after OA attempts fail. Disabled by default.
-        scihub_base_url: Optional preferred Sci-Hub mirror; the configured
-            mirror list is tried after it.
-    Returns:
-        Download path on success or explanatory error message.
+    Returns the downloaded path, or None when every stage failed; `attempt_errors`
+    then carries one line per stage: stage,reason elapsed, detail.
     """
-    source_name = source.strip().lower()
-
     primary_downloaders = {
         "arxiv": arxiv_searcher.download_pdf,
         "biorxiv": biorxiv_searcher.download_pdf,
@@ -1285,8 +1438,8 @@ async def download_with_fallback(
         "openreview": openreview_searcher.download_pdf,
     }
 
-    attempt_errors: List[str] = []
     primary_error = ""
+    started = time.monotonic()
     if source_name in primary_downloaders:
         try:
             primary_result = await asyncio.to_thread(primary_downloaders[source_name], paper_id, save_path)
@@ -1298,21 +1451,32 @@ async def download_with_fallback(
             primary_error = str(exc)
             logger.warning("Primary download failed for %s/%s: %s", source_name, paper_id, exc)
     else:
-        primary_error = f"Unsupported source '{source_name}' for primary download."
+        primary_error = (
+            f"Unsupported source '{source_name}' for primary download; "
+            "pass a supported source or call download_url"
+        )
 
     if primary_error:
-        attempt_errors.append(f"primary: {primary_error}")
+        attempt_errors.append(
+            f"primary:{_failure_reason(primary_error)} "
+            f"({time.monotonic() - started:.1f}s): {primary_error}"
+        )
 
+    started = time.monotonic()
     repository_result, repository_error = await _try_repository_fallback(
         doi, title, save_path, expected_title=title,
     )
     if repository_result:
         return repository_result
     if repository_error:
-        attempt_errors.append(f"repositories: {repository_error}")
+        attempt_errors.append(
+            f"repositories:{_failure_reason(repository_error)} "
+            f"({time.monotonic() - started:.1f}s): {repository_error}"
+        )
 
     normalized_doi = (doi or "").strip()
     if normalized_doi:
+        started = time.monotonic()
         unpaywall_url = await asyncio.to_thread(unpaywall_resolver.resolve_best_pdf_url, normalized_doi)
         if unpaywall_url:
             unpaywall_result = await _download_from_url(
@@ -1321,15 +1485,24 @@ async def download_with_fallback(
             )
             if unpaywall_result:
                 return unpaywall_result
-            attempt_errors.append("unpaywall: resolved OA URL but download failed (or content did not match expected title)")
+            attempt_errors.append(
+                "unpaywall:failed "
+                f"({time.monotonic() - started:.1f}s): resolved OA URL but download failed "
+                "(or content did not match expected title)"
+            )
         else:
-            attempt_errors.append("unpaywall: no OA URL found (or PAPER_SEARCH_MCP_UNPAYWALL_EMAIL/UNPAYWALL_EMAIL missing)")
+            attempt_errors.append(
+                "unpaywall:not_held "
+                f"({time.monotonic() - started:.1f}s): no OA URL found "
+                "(or PAPER_SEARCH_MCP_UNPAYWALL_EMAIL/UNPAYWALL_EMAIL missing)"
+            )
     else:
-        attempt_errors.append("unpaywall: DOI not provided")
+        attempt_errors.append("unpaywall:skipped: DOI not provided")
 
     if not use_scihub:
-        return "Download failed after OA fallback chain. Details: " + " | ".join(attempt_errors)
+        return None
 
+    started = time.monotonic()
     fallback_identifier = (doi or "").strip() or (title or "").strip() or paper_id
     fallback_result, scihub_errors = await asyncio.to_thread(
         _try_scihub_mirrors,
@@ -1341,9 +1514,156 @@ async def download_with_fallback(
     )
     if fallback_result:
         return fallback_result
-    attempt_errors.extend(f"scihub: {error}" for error in scihub_errors)
+    elapsed = time.monotonic() - started
+    attempt_errors.extend(
+        f"scihub:{_failure_reason(error)} ({elapsed:.1f}s): {error}"
+        for error in (scihub_errors or ["no mirror configured"])
+    )
+    return None
 
-    return "Download failed after OA fallback chain and Sci-Hub fallback. Details: " + " | ".join(attempt_errors)
+
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True})
+async def download_with_fallback(
+    source: str,
+    paper_id: str,
+    doi: str = "",
+    title: str = "",
+    save_path: str = "./downloads",
+    use_scihub: bool = False,
+    scihub_base_url: str = "",
+) -> str:
+    """Try source-native download, OA repositories, Unpaywall, then optional Sci-Hub.
+
+    The whole call is bounded by PAPER_SEARCH_MCP_DOWNLOAD_DEADLINE_SECONDS
+    (default 90 s); each HTTP request by 10 s. On failure every stage is listed
+    as stage:reason elapsed, with reason one of blocked_by_bot_challenge,
+    rate_limited, timeout, not_held, skipped or failed.
+
+    Args:
+        source: Source name (arxiv, biorxiv, medrxiv, iacr, semantic, crossref, pubmed, pmc, core, europepmc, citeseerx, doaj, base, zenodo, hal, ssrn).
+        paper_id: Source-native paper identifier.
+        doi: Optional DOI used for repository/unpaywall/Sci-Hub fallback.
+        title: Optional title used for repository/Sci-Hub fallback when DOI is unavailable.
+        save_path: Directory to save downloaded files.
+        use_scihub: Whether to fallback to Sci-Hub after OA attempts fail. Disabled by default.
+        scihub_base_url: Optional preferred Sci-Hub mirror; the configured
+            mirror list is tried after it.
+    Returns:
+        Download path on success or explanatory error message.
+    """
+    source_name = source.strip().lower()
+    deadline = _download_deadline_seconds()
+    attempt_errors: List[str] = []
+    started = time.monotonic()
+
+    try:
+        result = await asyncio.wait_for(
+            _download_with_fallback_steps(
+                source_name,
+                paper_id,
+                doi,
+                title,
+                save_path,
+                use_scihub,
+                scihub_base_url,
+                attempt_errors,
+            ),
+            timeout=deadline,
+        )
+    except asyncio.TimeoutError:
+        attempt_errors.append(
+            f"deadline:timeout: exceeded {deadline:.0f}s before a copy was found; "
+            "the remaining chain was abandoned"
+        )
+        result = None
+    except asyncio.CancelledError:
+        logger.warning(
+            "download_with_fallback for %s/%s was cancelled by the client after %.1fs; "
+            "not starting further sources",
+            source_name,
+            paper_id,
+            time.monotonic() - started,
+        )
+        raise
+
+    if result:
+        return result
+
+    chain = "OA fallback chain and Sci-Hub fallback" if use_scihub else "OA fallback chain"
+    return (
+        f"Download failed after {chain} ({time.monotonic() - started:.1f}s). Details: "
+        + " | ".join(attempt_errors or ["no attempt recorded"])
+    )
+
+
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True})
+async def download_url(
+    url: str,
+    expected_title: str = "",
+    expected_doi: str = "",
+    filename: str = "",
+    save_path: str = "./downloads",
+) -> Dict[str, Any]:
+    """Download a PDF from an https URL after validating the address and the file.
+
+    For a copy found through search (an OA repository, a publisher or an
+    archived page) that no configured source downloader serves. Only public
+    https addresses are fetched, redirects are re-checked hop by hop, at most
+    100 MB is read, and the bytes must be a PDF whose text matches
+    expected_title or expected_doi (give at least one: an unverified PDF is
+    refused). Saved atomically 0644 under save_path.
+
+    Args:
+        url: https URL of the PDF.
+        expected_title: Title the PDF text must match (at least 60% of its
+            significant title tokens).
+        expected_doi: DOI the PDF text must contain. Give at least one of
+            expected_title / expected_doi.
+        filename: Optional base name without extension; default derived from
+            the URL.
+        save_path: Directory to save the PDF (default ./downloads).
+    Returns:
+        {"path", "bytes", "sha256", "verified", "source_url", "retrieved_at"}.
+    Raises:
+        ToolError: the URL was refused, the fetch failed, the response was a
+            bot-challenge page or not a PDF, or the PDF did not match the hints
+            (nothing is saved in those cases).
+    """
+    title_hint = (expected_title or "").strip()
+    doi_hint = (expected_doi or "").strip()
+    if not title_hint and not doi_hint:
+        raise ToolError(
+            "download_url requires expected_title or expected_doi; an unverified PDF is not saved"
+        )
+
+    content, reason = await _fetch_public_pdf_bytes(url)
+    if content is None:
+        raise ToolError(f"download_url could not fetch {url}: {reason}")
+
+    matches = await asyncio.to_thread(
+        _pdf_matches_expected, content, title_hint, doi_hint
+    )
+    if not matches:
+        raise ToolError(
+            f"downloaded PDF from {url} does not match expected_title={title_hint!r} "
+            f"expected_doi={doi_hint!r}; nothing was saved"
+        )
+
+    base = (filename or "").strip()
+    if not base:
+        path_part = unquote(urlsplit(url).path).rstrip("/")
+        base = os.path.splitext(os.path.basename(path_part))[0] or title_hint or "download"
+    output_path = os.path.join(save_path, f"{_safe_filename(base)}.pdf")
+    saved = _save_pdf_bytes(content, output_path)
+    logger.info("download_url saved %s bytes from %s to %s", len(content), url, saved)
+    return {
+        "path": saved,
+        "bytes": len(content),
+        "sha256": hashlib.sha256(content).hexdigest(),
+        "verified": "title+doi" if title_hint and doi_hint else ("title" if title_hint else "doi"),
+        "source_url": url,
+        "retrieved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
 
 
 @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})

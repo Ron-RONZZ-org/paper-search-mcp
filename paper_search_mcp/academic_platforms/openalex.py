@@ -20,7 +20,10 @@ class OpenAlexSearcher(PaperSource):
 
     BASE_URL = "https://api.openalex.org/works"
     DEFAULT_USER_AGENT = "paper-search-mcp/1.0"
-    DEFAULT_EMAIL = "openags@example.com"
+    # No personal contact address baked in: OPENALEX_EMAIL (or
+    # PAPER_SEARCH_MCP_OPENALEX_EMAIL) is deployment configuration; when unset
+    # the polite-pool mailto suffix is omitted.
+    DEFAULT_EMAIL = ""
 
     def __init__(
         self,

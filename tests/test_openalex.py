@@ -154,7 +154,17 @@ class TestOpenAlexSearcher(unittest.TestCase):
     def test_user_agent_header(self):
         user_agent = self.searcher.session.headers.get("User-Agent", "")
         self.assertIn("paper-search-mcp", user_agent)
-        self.assertIn("mailto:", user_agent)
+        # No personal contact address is baked in: the mailto suffix appears
+        # only when OPENALEX_EMAIL is configured for the deployment.
+        if not (
+            os.environ.get("OPENALEX_EMAIL")
+            or os.environ.get("PAPER_SEARCH_MCP_OPENALEX_EMAIL")
+        ):
+            self.assertNotIn("mailto:", user_agent)
+
+    def test_user_agent_uses_configured_email(self):
+        searcher = OpenAlexSearcher(api_key="", email="contact@example.org")
+        self.assertIn("mailto:contact@example.org", searcher.session.headers["User-Agent"])
 
 
 class TestSearchOpenAlexTool(unittest.TestCase):

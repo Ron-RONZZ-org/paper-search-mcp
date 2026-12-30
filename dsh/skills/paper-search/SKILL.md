@@ -11,7 +11,8 @@ Academic paper discovery and retrieval in this harness runs through the `mcp__pa
 ## Core tools
 
 - `mcp__paper-search__search_papers` — multi-source concurrent search with deduplication and DOI backfill. Prefer it for broad queries; one call covers many sources at once.
-- `mcp__paper-search__download_with_fallback` — OA-first PDF download with a source-native → repository → Unpaywall fallback chain.
+- `mcp__paper-search__download_with_fallback` — OA-first PDF download with a source-native → repository → Unpaywall fallback chain. The whole call is bounded (default 90 s); a failure lists every stage as `stage:reason elapsed, detail` (`blocked_by_bot_challenge`, `rate_limited`, `timeout`, `not_held`, `skipped`, `failed`).
+- `mcp__paper-search__download_url` — fetch a PDF from a public https URL (e.g. an archived publisher copy) after validating the address and matching the PDF text to `expected_title` or `expected_doi`. Returns `path`, `bytes`, `sha256`, `verified`, `source_url`, `retrieved_at`.
 - `mcp__paper-search__search_unpaywall` — DOI-centric open-access metadata lookup.
 
 ## Source-specific tools
@@ -36,7 +37,7 @@ For speed, prefer a targeted set (`search_arxiv`, `search_semantic`, `search_cro
 
 1. Search: `search_papers` for broad coverage, `search_<source>` for targeted queries.
 2. Present results as a table: title, authors, year, source, DOI/URL.
-3. Full text: `read_<source>_paper`; PDF: `download_<source>` or `download_with_fallback`, then report the saved path.
+3. Full text: `read_<source>_paper`; PDF: `download_<source>` or `download_with_fallback`, then report the saved path. When the chain fails because a host serves a bot-challenge page (PMC, Europe PMC) or has no OA link, use `download_url` on an archived or repository copy with its title/DOI.
 
 ## Notes
 
