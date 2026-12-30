@@ -409,34 +409,74 @@ class TestRepositoryFallback(unittest.TestCase):
             )
 
         self.assertIsNone(result)
-        self.assertIn("did not match", error)
+        self.assertIn("download(s) failed", error)
         download.assert_awaited_once()
 
-    def test_arxiv_is_tried_before_other_repositories(self):
+    def test_download_failure_reasons_are_reported_and_classified(self):
         paper = SimpleNamespace(
-            pdf_url="https://arxiv.org/pdf/1234.5678",
-            paper_id="1234.5678",
+            pdf_url="https://europepmc.org/x.pdf",
+            paper_id="PMC1",
             title="Matching requested paper title",
-            doi="",
+            doi="10.1000/test",
         )
-        arxiv_searcher = SimpleNamespace(search=lambda query, max_results=3: [paper])
-        other_repo = SimpleNamespace(
-            search=lambda query, max_results=3: (_ for _ in ()).throw(
-                AssertionError("openaire should not be reached once arXiv matches")
-            )
-        )
+        searcher = SimpleNamespace(search=lambda query, max_results=3: [paper])
+
+        async def failing_download(
+            pdf_url, save_path, hint, expected_title="", expected_doi="", reasons=None
+        ):
+            if reasons is not None:
+                reasons.append("blocked_by_bot_challenge (Cloudflare challenge)")
+            return None
 
         with (
-            patch.object(server, "arxiv_searcher", arxiv_searcher),
-            patch.object(server, "openaire_searcher", other_repo),
+            patch.object(server, "europepmc_searcher", searcher),
+            patch.object(server, "openalex_searcher", _empty_searcher()),
             patch.object(server, "core_searcher", _empty_searcher()),
-            patch.object(server, "europepmc_searcher", _empty_searcher()),
+            patch.object(server, "openaire_searcher", _empty_searcher()),
             patch.object(server, "pmc_searcher", _empty_searcher()),
+            patch.object(server, "arxiv_searcher", _empty_searcher()),
+            patch.object(server, "_download_from_url", new=failing_download),
+        ):
+            result, error = asyncio.run(
+                server._try_repository_fallback(
+                    doi="10.1000/test",
+                    title="Matching requested paper title",
+                    save_path="/tmp",
+                )
+            )
+        self.assertIsNone(result)
+        self.assertIn("1 candidate download(s) failed", error)
+        self.assertIn("blocked_by_bot_challenge (Cloudflare challenge)", error)
+        self.assertEqual(server._failure_reason(error), "blocked_by_bot_challenge")
+
+    def test_repository_searchers_run_in_cost_order(self):
+        calls = []
+
+        def recording(name, results):
+            def search(query, max_results=3):
+                calls.append(name)
+                return results
+
+            return SimpleNamespace(search=search)
+
+        paper = SimpleNamespace(
+            pdf_url="https://example.org/right.pdf",
+            paper_id="right",
+            title="Matching requested paper title",
+            doi="10.1000/test",
+        )
+        with (
+            patch.object(server, "europepmc_searcher", recording("europepmc", [])),
+            patch.object(server, "openalex_searcher", recording("openalex", [])),
+            patch.object(server, "core_searcher", recording("core", [])),
+            patch.object(server, "openaire_searcher", recording("openaire", [])),
+            patch.object(server, "pmc_searcher", recording("pmc", [])),
+            patch.object(server, "arxiv_searcher", recording("arxiv", [paper])),
             patch.object(
                 server,
                 "_download_from_url",
                 new=AsyncMock(return_value="/tmp/ok.pdf"),
-            ) as download,
+            ),
         ):
             result, error = asyncio.run(
                 server._try_repository_fallback(
@@ -448,7 +488,11 @@ class TestRepositoryFallback(unittest.TestCase):
 
         self.assertEqual(result, "/tmp/ok.pdf")
         self.assertEqual(error, "")
-        download.assert_awaited_once()
+        # Each searcher may be queried by DOI and by title; the order is what matters.
+        self.assertEqual(
+            list(dict.fromkeys(calls)),
+            ["europepmc", "openalex", "core", "openaire", "pmc", "arxiv"],
+        )
 
 
 class TestTitleSimilarity(unittest.TestCase):

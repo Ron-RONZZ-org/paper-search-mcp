@@ -386,10 +386,22 @@ async def _download_from_url(
     filename_hint: str = "paper",
     expected_title: str = "",
     expected_doi: str = "",
+    reasons: Optional[List[str]] = None,
 ) -> Optional[str]:
-    """Download and, when identity hints are present, verify a fallback PDF."""
-    if not pdf_url:
+    """Download and, when identity hints are present, verify a fallback PDF.
+
+    When `reasons` is given, one classified reason string is appended for every
+    way the download can fail (http_403, blocked_by_bot_challenge, not_a_pdf,
+    identity_mismatch, ...), so a caller can report why a candidate was dropped
+    instead of counting it as a mismatch.
+    """
+    def _fail(reason: str) -> Optional[str]:
+        if reasons is not None:
+            reasons.append(reason)
         return None
+
+    if not pdf_url:
+        return _fail("no_url")
 
     output_name = f"{_safe_filename(filename_hint)}.pdf"
     output_path = os.path.join(save_path, output_name)
@@ -400,8 +412,10 @@ async def _download_from_url(
         ) as client:
             response = await client.get(pdf_url)
 
-        if response.status_code >= 400 or not response.content:
-            return None
+        if response.status_code >= 400:
+            return _fail(f"http_{response.status_code}")
+        if not response.content:
+            return _fail("empty_response")
 
         content = bytes(response.content)
         content_type = (response.headers.get("content-type") or "").lower()
@@ -410,19 +424,19 @@ async def _download_from_url(
             logger.warning(
                 "Resolved URL served a %s page instead of a PDF: %s", challenge, pdf_url
             )
-            return None
+            return _fail(f"blocked_by_bot_challenge ({challenge})")
         if len(content) > DOWNLOAD_URL_MAX_BYTES:
             logger.warning(
                 "Resolved URL exceeded %d bytes: %s", DOWNLOAD_URL_MAX_BYTES, pdf_url
             )
-            return None
+            return _fail("too_large")
         if not _looks_like_pdf(content):
             logger.warning(
                 "Resolved URL did not return PDF bytes: %s (content-type=%s)",
                 pdf_url,
                 content_type,
             )
-            return None
+            return _fail(f"not_a_pdf (content-type={content_type or 'unknown'})")
 
         if expected_title or expected_doi:
             matches = await asyncio.to_thread(
@@ -438,12 +452,12 @@ async def _download_from_url(
                     expected_title[:120],
                     expected_doi,
                 )
-                return None
+                return _fail("identity_mismatch")
 
         return _save_pdf_bytes(content, output_path)
     except Exception as exc:
         logger.warning("Direct URL download failed for %s: %s", pdf_url, exc)
-        return None
+        return _fail(f"error ({exc})")
 
 
 async def _fetch_public_pdf_bytes(url: str) -> tuple[Optional[bytes], str]:
@@ -658,6 +672,8 @@ async def _try_repository_fallback(
 
     repository_errors: List[str] = []
     rejected_candidates = 0
+    failed_downloads = 0
+    download_reasons: List[str] = []
     attempted_urls: set[str] = set()
 
     for repo_name, searcher in repository_searchers:
@@ -714,23 +730,34 @@ async def _try_repository_fallback(
                 attempted_urls.add(pdf_url)
                 raw_paper_id = getattr(paper, "paper_id", "")
                 paper_id = str(raw_paper_id or query).strip()
+                candidate_reasons: List[str] = []
                 downloaded = await _download_from_url(
                     pdf_url,
                     save_path,
                     f"{repo_name}_{paper_id}",
                     expected_title=validation_title,
                     expected_doi=doi,
+                    reasons=candidate_reasons,
                 )
                 if downloaded:
                     return downloaded, ""
-                rejected_candidates += 1
+                failed_downloads += 1
+                for reason in candidate_reasons:
+                    if reason not in download_reasons:
+                        download_reasons.append(reason)
             # This query already returned candidates; searching the same
             # repository again by title only burns the call deadline.
             break
 
     if rejected_candidates:
         repository_errors.append(
-            f"{rejected_candidates} candidate PDF(s) did not match the requested paper"
+            f"{rejected_candidates} candidate(s) did not match the requested paper"
+        )
+    if failed_downloads:
+        detail = "; ".join(download_reasons[:5])
+        repository_errors.append(
+            f"{failed_downloads} candidate download(s) failed"
+            + (f": {detail}" if detail else "")
         )
     if not repository_errors:
         repository_errors.append("no repository PDF candidate found")
