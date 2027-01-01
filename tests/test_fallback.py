@@ -695,5 +695,143 @@ class TestDownloadFromUrl(unittest.TestCase):
         verifier.assert_called_once_with(content, "", "10.1000/example")
 
 
+class TestDownloadHeaders(unittest.TestCase):
+    """The fallback fetch sends browser headers and retries a 403 once with a Referer."""
+
+    @staticmethod
+    def _response(status_code=200, content=b"%PDF-1.7\nverified"):
+        return SimpleNamespace(
+            content=content,
+            headers={"content-type": "application/pdf"},
+            status_code=status_code,
+        )
+
+    def _recording_client(self, responses, calls):
+        """An AsyncClient stand-in that records constructor kwargs and replays responses."""
+
+        class _RecordingClient:
+            def __init__(self, **kwargs):
+                calls.append(kwargs)
+                self._response = responses[min(len(calls) - 1, len(responses) - 1)]
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, traceback):
+                return False
+
+            async def get(self, url):
+                return self._response
+
+        return _RecordingClient
+
+    def test_download_from_url_sends_browser_headers(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as save_path, patch.object(
+            server.httpx, "AsyncClient", self._recording_client([self._response()], calls)
+        ):
+            result = asyncio.run(
+                server._download_from_url("https://example.org/paper.pdf", save_path)
+            )
+
+        self.assertIsNotNone(result)
+        headers = calls[0]["headers"]
+        self.assertIn("Mozilla/5.0", headers["User-Agent"])
+        self.assertIn("application/pdf", headers["Accept"])
+
+    def test_forbidden_retries_once_with_referer(self):
+        calls = []
+        client = self._recording_client([self._response(403, b""), self._response()], calls)
+        with tempfile.TemporaryDirectory() as save_path, patch.object(
+            server.httpx, "AsyncClient", client
+        ):
+            result = asyncio.run(
+                server._download_from_url(
+                    "https://escholarship.org/content/x/x.pdf", save_path
+                )
+            )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("Referer", calls[0]["headers"])
+        self.assertEqual(calls[1]["headers"]["Referer"], "https://escholarship.org/")
+
+    def test_still_forbidden_after_retry_is_not_written(self):
+        calls = []
+        client = self._recording_client([self._response(403, b""), self._response(403, b"")], calls)
+        with tempfile.TemporaryDirectory() as parent, patch.object(
+            server.httpx, "AsyncClient", client
+        ):
+            save_path = os.path.join(parent, "downloads")
+            reasons = []
+            result = asyncio.run(
+                server._download_from_url(
+                    "https://example.org/paper.pdf", save_path, reasons=reasons
+                )
+            )
+
+            self.assertIsNone(result)
+            self.assertEqual(reasons, ["http_403"])
+            self.assertFalse(os.path.exists(save_path))
+
+
+class TestDiscoveryOnlySource(unittest.TestCase):
+    """A search-side provider without a downloader starts at the fallback chain."""
+
+    def test_openalex_skips_the_primary_stage(self):
+        with patch(
+            "paper_search_mcp.server._try_repository_fallback",
+            new=AsyncMock(return_value=("/tmp/repository-hit.pdf", "")),
+        ):
+            result = asyncio.run(
+                server.download_with_fallback(
+                    source="openalex",
+                    paper_id="W123",
+                    doi="10.1000/test",
+                    title="test",
+                )
+            )
+
+        self.assertEqual(result, "/tmp/repository-hit.pdf")
+
+    def test_openalex_does_not_report_an_unsupported_primary(self):
+        with (
+            patch(
+                "paper_search_mcp.server._try_repository_fallback",
+                new=AsyncMock(return_value=(None, "repo failed")),
+            ),
+            patch.object(server.unpaywall_resolver, "resolve_best_pdf_url", return_value=None),
+        ):
+            result = asyncio.run(
+                server.download_with_fallback(
+                    source="openalex",
+                    paper_id="W123",
+                    doi="10.1000/test",
+                    title="test",
+                )
+            )
+
+        self.assertNotIn("Unsupported source", result)
+
+    def test_unknown_source_still_reports_unsupported(self):
+        with (
+            patch(
+                "paper_search_mcp.server._try_repository_fallback",
+                new=AsyncMock(return_value=(None, "repo failed")),
+            ),
+            patch.object(server.unpaywall_resolver, "resolve_best_pdf_url", return_value=None),
+        ):
+            result = asyncio.run(
+                server.download_with_fallback(
+                    source="bogus",
+                    paper_id="W123",
+                    doi="10.1000/test",
+                    title="test",
+                )
+            )
+
+        self.assertIn("Unsupported source 'bogus' for primary download", result)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -258,6 +258,11 @@ ALL_SOURCES.append("acm")
 # Explicit-only institutional sources never consume quota via sources="all".
 EXPLICIT_ONLY_SOURCES = ["wos", "scopus"]
 
+# Search-side providers that expose no downloader of their own: passing one of
+# these to download_with_fallback starts at the OA repository / Unpaywall
+# chain instead of failing as an unsupported primary source.
+DISCOVERY_ONLY_SOURCES = frozenset({"openalex", "unpaywall"})
+
 
 def _parse_sources(sources: str) -> List[str]:
     if not sources or sources.strip().lower() == "all":
@@ -380,6 +385,43 @@ def _save_pdf_bytes(content: bytes, output_path: str) -> str:
                 pass
 
 
+# Direct PDF fetches send browser-like headers: several open-access
+# repositories and publisher CDNs (eScholarship, for one) answer HTTP 403 to
+# the default `python-httpx/x.y` user agent while serving the same URL to a
+# browser.
+FALLBACK_DOWNLOAD_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/122.0 Safari/537.36"
+    ),
+    "Accept": "application/pdf,application/octet-stream;q=0.9,*/*;q=0.8",
+}
+
+# Status codes that earn one retry with a Referer from the same origin.
+FALLBACK_RETRY_STATUS_CODES = frozenset({403, 429})
+
+
+def _origin_of(url: str) -> str:
+    """The scheme://host/ origin of a URL, or "" when it cannot be parsed."""
+    parsed = urlsplit(url)
+    if not parsed.scheme or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}/"
+
+
+async def _download_http_get(url: str, extra_headers: Optional[Dict[str, str]] = None):
+    """GET a URL with the shared browser-like download headers."""
+    headers = dict(FALLBACK_DOWNLOAD_HEADERS)
+    if extra_headers:
+        headers.update(extra_headers)
+    async with httpx.AsyncClient(
+        follow_redirects=True,
+        timeout=DOWNLOAD_REQUEST_TIMEOUT_SECONDS,
+        headers=headers,
+    ) as client:
+        return await client.get(url)
+
+
 async def _download_from_url(
     pdf_url: str,
     save_path: str,
@@ -407,10 +449,13 @@ async def _download_from_url(
     output_path = os.path.join(save_path, output_name)
 
     try:
-        async with httpx.AsyncClient(
-            follow_redirects=True, timeout=DOWNLOAD_REQUEST_TIMEOUT_SECONDS
-        ) as client:
-            response = await client.get(pdf_url)
+        response = await _download_http_get(pdf_url)
+        if response.status_code in FALLBACK_RETRY_STATUS_CODES:
+            referer = _origin_of(pdf_url)
+            if referer:
+                retry = await _download_http_get(pdf_url, {"Referer": referer})
+                if retry.status_code < 400 and retry.content:
+                    response = retry
 
         if response.status_code >= 400:
             return _fail(f"http_{response.status_code}")
@@ -469,7 +514,9 @@ async def _fetch_public_pdf_bytes(url: str) -> tuple[Optional[bytes], str]:
     current = (url or "").strip()
     try:
         async with httpx.AsyncClient(
-            follow_redirects=False, timeout=DOWNLOAD_REQUEST_TIMEOUT_SECONDS
+            follow_redirects=False,
+            timeout=DOWNLOAD_REQUEST_TIMEOUT_SECONDS,
+            headers=FALLBACK_DOWNLOAD_HEADERS,
         ) as client:
             for hop in range(DOWNLOAD_URL_MAX_REDIRECTS + 1):
                 current = validate_public_https_url(current)
@@ -1477,6 +1524,10 @@ async def _download_with_fallback_steps(
         except Exception as exc:
             primary_error = str(exc)
             logger.warning("Primary download failed for %s/%s: %s", source_name, paper_id, exc)
+    elif source_name in DISCOVERY_ONLY_SOURCES:
+        # A search-side provider with no downloader of its own: there is
+        # nothing to try first, the fallback chain below is its download path.
+        logger.info("Source %s has no primary downloader; starting at the fallback chain", source_name)
     else:
         primary_error = (
             f"Unsupported source '{source_name}' for primary download; "
@@ -1567,7 +1618,7 @@ async def download_with_fallback(
     rate_limited, timeout, not_held, skipped or failed.
 
     Args:
-        source: Source name (arxiv, biorxiv, medrxiv, iacr, semantic, crossref, pubmed, pmc, core, europepmc, citeseerx, doaj, base, zenodo, hal, ssrn).
+        source: Source name (arxiv, biorxiv, medrxiv, iacr, semantic, crossref, pubmed, pmc, core, europepmc, citeseerx, doaj, base, zenodo, hal, ssrn, openalex, unpaywall). Search-side providers without a downloader of their own (openalex, unpaywall) start at the OA repository / Unpaywall chain.
         paper_id: Source-native paper identifier.
         doi: Optional DOI used for repository/unpaywall/Sci-Hub fallback.
         title: Optional title used for repository/Sci-Hub fallback when DOI is unavailable.
